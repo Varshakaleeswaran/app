@@ -8,6 +8,8 @@ from sklearn.metrics.pairwise import cosine_similarity
 import numpy as np
 import string
 import os
+from datetime import datetime
+from collections import Counter
 
 # Download required NLTK data
 try:
@@ -26,6 +28,94 @@ except LookupError:
     nltk.download('wordnet', quiet=True)
 
 # punkt_tab is downloaded as part of punkt in newer versions
+
+class ConversationContext:
+    """
+    Manages conversation context for multi-turn dialogue.
+    
+    Tracks conversation history to enable context-aware responses and follow-up questions.
+    
+    Attributes:
+        history (list): List of conversation exchanges
+        max_history (int): Maximum number of exchanges to remember
+    """
+    
+    def __init__(self, max_history=5):
+        """
+        Initialize conversation context.
+        
+        Args:
+            max_history (int): Maximum conversation exchanges to track
+        """
+        self.history = []
+        self.max_history = max_history
+        self.context_keywords = []
+    
+    def add_exchange(self, question, answer, confidence, matched_faq_id=None):
+        """
+        Store a Q&A exchange in conversation history.
+        
+        Args:
+            question (str): User's question
+            answer (str): Chatbot's answer
+            confidence (float): Confidence score
+            matched_faq_id (int): Index of matched FAQ
+        """
+        exchange = {
+            'timestamp': datetime.now(),
+            'question': question,
+            'answer': answer,
+            'confidence': confidence,
+            'matched_faq_id': matched_faq_id
+        }
+        
+        self.history.append(exchange)
+        
+        # Keep only recent history
+        if len(self.history) > self.max_history:
+            self.history.pop(0)
+        
+        # Update context keywords
+        self._update_context_keywords()
+    
+    def _update_context_keywords(self):
+        """
+        Extract and update keywords from conversation history.
+        """
+        all_words = []
+        for exchange in self.history:
+            # Simple tokenization for context
+            words = exchange['question'].lower().split()
+            all_words.extend(words)
+        
+        # Get most common words as context
+        word_counts = Counter(all_words)
+        self.context_keywords = [word for word, count in word_counts.most_common(10)]
+    
+    def get_context_keywords(self):
+        """
+        Get current context keywords.
+        
+        Returns:
+            list: Most relevant keywords from conversation
+        """
+        return self.context_keywords
+    
+    def get_history(self):
+        """
+        Get conversation history.
+        
+        Returns:
+            list: List of conversation exchanges
+        """
+        return self.history
+    
+    def clear(self):
+        """
+        Reset conversation context.
+        """
+        self.history = []
+        self.context_keywords = []
 
 class HiddenCurriculumChatbot:
     """
@@ -107,27 +197,36 @@ class HiddenCurriculumChatbot:
         # Join tokens back into a string
         return ' '.join(processed_tokens)
     
-    def get_response(self, user_query):
+    def get_response(self, user_query, context=None):
         """
         Get chatbot response for a user query using TF-IDF and cosine similarity.
         
         Process:
         1. Preprocess user query
-        2. Convert query to TF-IDF vector
-        3. Calculate cosine similarity with all FAQ questions
-        4. Return answer with highest similarity score
+        2. Optionally enhance with conversation context
+        3. Convert query to TF-IDF vector
+        4. Calculate cosine similarity with all FAQ questions
+        5. Return answer with highest similarity score and matched FAQ ID
         
         Args:
             user_query (str): User's question
+            context (ConversationContext): Optional conversation context
             
         Returns:
-            tuple: (answer, confidence_score)
+            tuple: (answer, confidence_score, matched_faq_id, follow_up_suggestions)
         """
         # Preprocess the user query
         preprocessed_query = self.preprocess_text(user_query)
         
+        # Enhance query with context keywords if available
+        if context and context.get_context_keywords():
+            context_keywords = ' '.join(context.get_context_keywords()[:3])
+            enhanced_query = f"{preprocessed_query} {context_keywords}"
+        else:
+            enhanced_query = preprocessed_query
+        
         # Convert query to TF-IDF vector
-        query_vector = self.vectorizer.transform([preprocessed_query])
+        query_vector = self.vectorizer.transform([enhanced_query])
         
         # Calculate cosine similarity between query and all FAQ questions
         similarity_scores = cosine_similarity(query_vector, self.tfidf_matrix)
@@ -136,18 +235,46 @@ class HiddenCurriculumChatbot:
         best_match_idx = np.argmax(similarity_scores)
         best_score = similarity_scores[0][best_match_idx]
         
+        # Get follow-up suggestions (top 3 related FAQs)
+        follow_up_suggestions = self._get_follow_up_suggestions(similarity_scores[0], best_match_idx)
+        
         # Check if similarity score meets threshold
         if best_score < self.confidence_threshold:
             return (
                 "I'm not sure about that specific question. Could you rephrase it or ask about topics like: "
                 "emailing professors, office hours, class participation, time management, internships, networking, "
-                "academic integrity, or student resources?",
-                best_score
+                "academic integrity, student resources, financial aid, or campus life?",
+                best_score,
+                None,
+                follow_up_suggestions
             )
         
-        # Return the corresponding answer and confidence score
+        # Return the corresponding answer, confidence score, FAQ ID, and suggestions
         answer = self.df.iloc[best_match_idx]['answer']
-        return answer, best_score
+        return answer, best_score, best_match_idx, follow_up_suggestions
+    
+    def _get_follow_up_suggestions(self, similarity_scores, best_match_idx, top_n=3):
+        """
+        Get follow-up question suggestions based on similarity scores.
+        
+        Args:
+            similarity_scores (array): Similarity scores for all FAQs
+            best_match_idx (int): Index of best match
+            top_n (int): Number of suggestions to return
+            
+        Returns:
+            list: List of suggested follow-up questions
+        """
+        # Get indices of top similar questions (excluding the best match)
+        top_indices = np.argsort(similarity_scores)[::-1]
+        suggestions = []
+        
+        for idx in top_indices:
+            if idx != best_match_idx and len(suggestions) < top_n:
+                if similarity_scores[idx] > 0.1:  # Minimum relevance threshold
+                    suggestions.append(self.df.iloc[idx]['question'])
+        
+        return suggestions
     
     def get_all_topics(self):
         """
@@ -157,3 +284,37 @@ class HiddenCurriculumChatbot:
             list: All FAQ questions in the dataset
         """
         return self.df['question'].tolist()
+    
+    def get_categories(self):
+        """
+        Get all unique categories from the FAQ dataset.
+        
+        Returns:
+            list: List of unique categories
+        """
+        if 'category' in self.df.columns:
+            return sorted(self.df['category'].unique().tolist())
+        return []
+    
+    def get_faqs_by_category(self, category):
+        """
+        Get all FAQs belonging to a specific category.
+        
+        Args:
+            category (str): Category name
+            
+        Returns:
+            DataFrame: FAQs in the specified category
+        """
+        if 'category' in self.df.columns:
+            return self.df[self.df['category'] == category]
+        return pd.DataFrame()
+    
+    def get_faq_count(self):
+        """
+        Get total number of FAQs in the database.
+        
+        Returns:
+            int: Number of FAQs
+        """
+        return len(self.df)
